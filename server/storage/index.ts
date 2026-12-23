@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type {AppSettings, AuditLog, UserRole} from '../types.ts';
 import {FileStorageAdapter} from './fileAdapter.ts';
+import {createMySqlStorageAdapterFromEnv} from './mysqlAdapter.ts';
 import {createDefaultSettings, isServerlessRuntime, type StorageAdapter} from './interface.ts';
 import {
   GoogleSheetsStorageAdapter,
@@ -15,6 +16,14 @@ let initPromise: Promise<StorageAdapter> | null = null;
 async function doInitializeStorage(): Promise<StorageAdapter> {
   const envDefaults = createDefaultSettings();
   const envSheetsConfig = resolveSheetsConfigFromSettings(envDefaults);
+
+  if (process.env.STORAGE_PROVIDER === 'mysql') {
+    const mysql = createMySqlStorageAdapterFromEnv();
+    await mysql.init();
+    activeAdapter = mysql;
+    initialized = true;
+    return activeAdapter;
+  }
 
   // On serverless platforms (e.g. Vercel), check env-configured Google Sheets FIRST
   // so we never crash trying to write to a read-only working directory.
@@ -47,9 +56,17 @@ async function doInitializeStorage(): Promise<StorageAdapter> {
   const localSettings = await fileAdapter.getSettings();
 
   const preferredProvider =
-    process.env.STORAGE_PROVIDER === 'google_sheets'
-      ? 'google_sheets'
+    process.env.STORAGE_PROVIDER === 'google_sheets' || process.env.STORAGE_PROVIDER === 'mysql'
+      ? process.env.STORAGE_PROVIDER
       : localSettings.storageProvider;
+
+  if (preferredProvider === 'mysql') {
+    const mysql = createMySqlStorageAdapterFromEnv();
+    await mysql.init();
+    activeAdapter = mysql;
+    initialized = true;
+    return activeAdapter;
+  }
 
   if (preferredProvider === 'google_sheets') {
     const sheetsConfig = resolveSheetsConfigFromSettings(localSettings);
@@ -98,7 +115,11 @@ export async function switchActiveStorage(
   const prev = activeAdapter;
   let next: StorageAdapter;
 
-  if (settings.storageProvider === 'google_sheets') {
+  if (settings.storageProvider === 'mysql') {
+    const mysql = createMySqlStorageAdapterFromEnv();
+    await mysql.init();
+    next = mysql;
+  } else if (settings.storageProvider === 'google_sheets') {
     const config = resolveSheetsConfigFromSettings(settings);
     if (!config) {
       throw new Error(

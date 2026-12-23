@@ -507,7 +507,7 @@ export function DatabaseSettingsSection({
   notify: (type: 'success' | 'error', text: string) => void;
 }) {
   const {bundle, loading, reload} = useAdminSettings(notify);
-  const [provider, setProvider] = useState<'file' | 'google_sheets'>('file');
+  const [provider, setProvider] = useState<'file' | 'google_sheets' | 'mysql'>('file');
   const [serviceAccountEmail, setServiceAccountEmail] = useState('');
   const [privateKey, setPrivateKey] = useState('');
   const [spreadsheetId, setSpreadsheetId] = useState('');
@@ -566,7 +566,8 @@ export function DatabaseSettingsSection({
         }),
       });
       setPrivateKey('');
-      notify('success', `Active storage switched to ${provider === 'google_sheets' ? 'Google Sheets' : 'TXT/JSON File Storage'}.`);
+      const providerName = provider === 'google_sheets' ? 'Google Sheets' : provider === 'mysql' ? 'MySQL' : 'TXT/JSON File Storage';
+      notify('success', `Active storage switched to ${providerName}.`);
       await reload();
     } catch (err) {
       notify('error', (err as Error).message);
@@ -615,11 +616,11 @@ export function DatabaseSettingsSection({
         <div>
           <h2 className="text-base font-bold text-slate-900">Storage Provider</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Active: <strong className="text-slate-800">{bundle.storageStatus.provider === 'google_sheets' ? 'Google Sheets API' : 'TXT/JSON Local Files'}</strong> · {bundle.storageStatus.message}
+            Active: <strong className="text-slate-800">{bundle.storageStatus.provider === 'google_sheets' ? 'Google Sheets API' : bundle.storageStatus.provider === 'mysql' ? 'MySQL' : 'TXT/JSON Local Files'}</strong> · {bundle.storageStatus.message}
           </p>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <button
             type="button"
             onClick={() => setProvider('file')}
@@ -642,7 +643,24 @@ export function DatabaseSettingsSection({
             <p className="text-sm font-semibold text-slate-900">Google Sheets API</p>
             <p className="mt-1 text-xs text-slate-500">Recommended for Vercel and serverless deployments. Credentials stay server-side.</p>
           </button>
+          <button
+            type="button"
+            onClick={() => setProvider('mysql')}
+            className={cn(
+              'rounded-xl border p-4 text-left transition-colors',
+              provider === 'mysql' ? 'border-blue-600 bg-blue-50/50' : 'border-slate-200 hover:bg-slate-50',
+            )}
+          >
+            <p className="text-sm font-semibold text-slate-900">MySQL</p>
+            <p className="mt-1 text-xs text-slate-500">Durable SQL storage for hosted and self-managed MySQL databases.</p>
+          </button>
         </div>
+
+        {provider === 'mysql' && (
+          <div className="rounded-xl border border-blue-100 bg-blue-50/60 p-4 text-xs leading-relaxed text-slate-700">
+            Configure server-side environment variables before activating MySQL: <code>STORAGE_PROVIDER=mysql</code> and either <code>MYSQL_URL</code> or <code>MYSQL_HOST</code>, <code>MYSQL_PORT</code>, <code>MYSQL_USER</code>, <code>MYSQL_PASSWORD</code>, and <code>MYSQL_DATABASE</code>. Credentials are never sent to the browser. Save &amp; Activate verifies the connection and creates the storage table.
+          </div>
+        )}
 
         {provider === 'google_sheets' && (
           <div className="space-y-4 pt-3 border-t border-slate-100">

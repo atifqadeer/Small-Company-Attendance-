@@ -1,5 +1,5 @@
 export type UserRole = 'admin' | 'employee';
-export type StorageProvider = 'file' | 'google_sheets';
+export type StorageProvider = 'file' | 'google_sheets' | 'mysql';
 export type EmploymentStatus = 'active' | 'inactive' | 'on_leave';
 export type AttendanceStatus =
   | 'present'
