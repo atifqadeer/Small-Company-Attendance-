@@ -1,0 +1,6 @@
+{
+  "name": "TimeMark",
+  "description": "Company employee attendance management system with live tracking, IP restrictions, TXT/JSON and Google Sheets storage, and PWA support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
