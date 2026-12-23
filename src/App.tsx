@@ -5,7 +5,7 @@ import {EmployeePortal} from './components/employee/EmployeePortal.tsx';
 import {OfflineBanner} from './components/PWAInstallButton.tsx';
 import {SetupWizard} from './components/setup/SetupWizard.tsx';
 import {ToastViewport, type ToastMessage} from './components/ui/Toast.tsx';
-import {apiRequest, setAuthToken} from './lib/api.ts';
+import {apiRequest, setAuthToken, setUnauthorizedHandler} from './lib/api.ts';
 import type {
   AdminProfile,
   AuthUser,
@@ -23,6 +23,7 @@ export default function App() {
 
   const toastIdRef = useRef(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const unauthorizedNotifiedRef = useRef(false);
 
   const notify = useCallback((type: 'success' | 'error', text: string) => {
     const id = ++toastIdRef.current;
@@ -33,14 +34,17 @@ export default function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const bootstrap = useCallback(async () => {
+  const bootstrap = useCallback(async (preserveExistingUserOnNull = false) => {
     setError(null);
     try {
       const res = await apiRequest<BootstrapPayload>('/api/bootstrap');
       setSetupCompleted(res.setupCompleted);
       setAllowSelfRegistration(res.allowSelfRegistration);
       setCompany(res.company);
-      setUser(res.user);
+      setUser((prev) => {
+        if (res.user) return res.user;
+        return preserveExistingUserOnNull ? prev : null;
+      });
     } catch (err) {
       setError((err as Error).message || 'Unable to connect to the server.');
     } finally {
@@ -49,10 +53,22 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void bootstrap();
+    setUnauthorizedHandler(() => {
+      if (unauthorizedNotifiedRef.current) return;
+      unauthorizedNotifiedRef.current = true;
+      setAuthToken(null);
+      setUser(null);
+      notify('error', 'Your session expired. Please sign in again.');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [notify]);
+
+  useEffect(() => {
+    void bootstrap(false);
   }, [bootstrap]);
 
   const handleLogout = async () => {
+    unauthorizedNotifiedRef.current = true;
     try {
       await apiRequest('/api/auth/logout', {method: 'POST'});
     } catch {
@@ -60,7 +76,7 @@ export default function App() {
     }
     setAuthToken(null);
     setUser(null);
-    void bootstrap();
+    void bootstrap(false);
   };
 
   if (loading) {
@@ -81,7 +97,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setLoading(true);
-              void bootstrap();
+              void bootstrap(false);
             }}
             className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700"
           >
@@ -97,6 +113,7 @@ export default function App() {
       {!setupCompleted ? (
         <SetupWizard
           onComplete={(adminUser, comp) => {
+            unauthorizedNotifiedRef.current = false;
             setUser(adminUser);
             setCompany(comp);
             setSetupCompleted(true);
@@ -108,8 +125,10 @@ export default function App() {
           company={company}
           allowSelfRegistration={allowSelfRegistration}
           onSuccess={(authedUser) => {
+            unauthorizedNotifiedRef.current = false;
             setUser(authedUser);
-            void bootstrap();
+            // Refresh company metadata without allowing a stale/race bootstrap response to log out the user
+            void bootstrap(true);
           }}
           notify={notify}
         />

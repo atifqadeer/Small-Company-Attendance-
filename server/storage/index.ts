@@ -113,6 +113,8 @@ export async function switchActiveStorage(
     next = fileAdapter;
   }
 
+  const prevSessions = await prev.getSessions().catch(() => []);
+
   if (migrateData && prev !== next) {
     const backup = await prev.exportBackup();
     backup.data.settings = settings;
@@ -123,6 +125,18 @@ export async function switchActiveStorage(
     await next.importBackup(backup);
   } else {
     await next.saveSettings(settings);
+  }
+
+  // Always preserve active sessions when switching storage so the signed-in admin isn't logged out
+  if (prev !== next && prevSessions.length > 0) {
+    const nextSessions = await next.getSessions().catch(() => []);
+    const byId = new Map<string, (typeof prevSessions)[number]>();
+    for (const s of [...prevSessions, ...nextSessions]) {
+      if (new Date(s.expiresAt).getTime() > Date.now()) {
+        byId.set(s.id, s);
+      }
+    }
+    await next.saveSessions(Array.from(byId.values()).slice(0, 500));
   }
 
   // Keep bootstrap provider pointer synced locally when writable (non-fatal on serverless)

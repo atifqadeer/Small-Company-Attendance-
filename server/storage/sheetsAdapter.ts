@@ -214,7 +214,9 @@ export class GoogleSheetsStorageAdapter implements StorageAdapter {
     }
   }
 
-  private async readRows<T>(sheetName: string): Promise<T[]> {
+  private readonly lastRowCounts = new Map<string, number>();
+
+  private async readRows<T>(sheetName: string, skipEmptyCache = false): Promise<T[]> {
     const cached = this.cache.get(sheetName) as CacheEntry<T[]> | undefined;
     if (cached && cached.expiresAt > Date.now()) {
       return cached.value;
@@ -235,7 +237,10 @@ export class GoogleSheetsStorageAdapter implements StorageAdapter {
           // Skip malformed row gracefully
         }
       }
-      this.cache.set(sheetName, {value: items, expiresAt: Date.now() + CACHE_TTL_MS});
+      this.lastRowCounts.set(sheetName, rows.length + 1);
+      if (!(skipEmptyCache && items.length === 0)) {
+        this.cache.set(sheetName, {value: items, expiresAt: Date.now() + CACHE_TTL_MS});
+      }
       return items;
     } catch (err) {
       throw new Error(mapSheetsError(err));
@@ -248,10 +253,6 @@ export class GoogleSheetsStorageAdapter implements StorageAdapter {
   ): Promise<void> {
     await this.enqueueWrite(async () => {
       try {
-        await this.sheets.spreadsheets.values.clear({
-          spreadsheetId: this.config.spreadsheetId,
-          range: `'${sheetName}'!A1:C`,
-        });
         const values: string[][] = [
           ['id', 'updatedAt', 'payload'],
           ...items.map((item) => [
@@ -260,12 +261,24 @@ export class GoogleSheetsStorageAdapter implements StorageAdapter {
             JSON.stringify(item),
           ]),
         ];
+
+        // Overwrite rows FIRST so concurrent readers never observe an empty sheet
         await this.sheets.spreadsheets.values.update({
           spreadsheetId: this.config.spreadsheetId,
           range: `'${sheetName}'!A1:C${values.length}`,
           valueInputOption: 'RAW',
           requestBody: {values},
         });
+
+        // Clear trailing leftover rows only if the table shrank
+        const prevCount = this.lastRowCounts.get(sheetName) ?? values.length + 100;
+        if (prevCount > values.length) {
+          await this.sheets.spreadsheets.values.clear({
+            spreadsheetId: this.config.spreadsheetId,
+            range: `'${sheetName}'!A${values.length + 1}:C${prevCount + 50}`,
+          });
+        }
+        this.lastRowCounts.set(sheetName, values.length);
         this.invalidate(sheetName);
       } catch (err) {
         throw new Error(mapSheetsError(err));
@@ -274,7 +287,7 @@ export class GoogleSheetsStorageAdapter implements StorageAdapter {
   }
 
   async getCompany(): Promise<CompanyInfo | null> {
-    const rows = await this.readRows<CompanyInfo>(this.config.worksheets.company);
+    const rows = await this.readRows<CompanyInfo>(this.config.worksheets.company, true);
     return rows[0] || null;
   }
   async saveCompany(company: CompanyInfo): Promise<CompanyInfo> {
@@ -283,7 +296,7 @@ export class GoogleSheetsStorageAdapter implements StorageAdapter {
   }
 
   getAdmins(): Promise<AdminUser[]> {
-    return this.readRows<AdminUser>(this.config.worksheets.admins);
+    return this.readRows<AdminUser>(this.config.worksheets.admins, true);
   }
   saveAdmins(admins: AdminUser[]): Promise<void> {
     return this.writeRows(this.config.worksheets.admins, admins);
@@ -297,7 +310,7 @@ export class GoogleSheetsStorageAdapter implements StorageAdapter {
   }
 
   getEmployees(): Promise<EmployeeUser[]> {
-    return this.readRows<EmployeeUser>(this.config.worksheets.employees);
+    return this.readRows<EmployeeUser>(this.config.worksheets.employees, true);
   }
   saveEmployees(employees: EmployeeUser[]): Promise<void> {
     return this.writeRows(this.config.worksheets.employees, employees);
@@ -322,7 +335,7 @@ export class GoogleSheetsStorageAdapter implements StorageAdapter {
 
   async getSettings(): Promise<AppSettings> {
     const defaults = createDefaultSettings();
-    const rows = await this.readRows<Partial<AppSettings>>(this.config.worksheets.settings);
+    const rows = await this.readRows<Partial<AppSettings>>(this.config.worksheets.settings, true);
     const saved = rows[0] || {};
     return {
       ...defaults,
@@ -344,7 +357,7 @@ export class GoogleSheetsStorageAdapter implements StorageAdapter {
   }
 
   getSessions(): Promise<SessionRecord[]> {
-    return this.readRows<SessionRecord>(this.config.worksheets.sessions);
+    return this.readRows<SessionRecord>(this.config.worksheets.sessions, true);
   }
   saveSessions(sessions: SessionRecord[]): Promise<void> {
     return this.writeRows(

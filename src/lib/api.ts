@@ -1,5 +1,6 @@
 // Hold bearer token strictly in JS memory (never localStorage / sessionStorage)
 let sessionToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   sessionToken = token;
@@ -7,6 +8,10 @@ export function setAuthToken(token: string | null): void {
 
 export function getAuthToken(): string | null {
   return sessionToken;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
 }
 
 export class ApiError extends Error {
@@ -50,6 +55,15 @@ export async function apiRequest<T>(
   }
 
   if (!res.ok) {
+    // Trigger session expiry handler only for protected routes (never login/register/bootstrap)
+    const isAuthEntry =
+      path.startsWith('/api/auth/login') ||
+      path.startsWith('/api/auth/register') ||
+      path.startsWith('/api/bootstrap') ||
+      path.startsWith('/api/setup');
+    if (res.status === 401 && !isAuthEntry && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     throw new ApiError(
       String(json.error || `Request failed (${res.status})`),
       res.status,
@@ -65,6 +79,9 @@ export async function apiDownload(path: string, fallbackFileName: string): Promi
   }
   const res = await fetch(path, {headers, credentials: 'include'});
   if (!res.ok) {
+    if (res.status === 401 && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     let msg = 'Download failed';
     try {
       const data = (await res.json()) as {error?: string};

@@ -21,7 +21,6 @@ import {
   decryptSecret,
   encryptSecret,
   extractClientIp,
-  generateSessionToken,
   hashPassword,
   hashToken,
   isEncryptionKeyConfigured,
@@ -34,8 +33,10 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   setSessionCookie,
+  signSessionToken,
   verifyCsrfForCookieAuth,
   verifyPassword,
+  verifySignedSessionToken,
   withPunchLock,
 } from './security.ts';
 import {getStorage, recordAuditLog, switchActiveStorage} from './storage/index.ts';
@@ -114,14 +115,53 @@ function extractToken(req: Request): string | null {
   return null;
 }
 
+// Lightweight in-memory revocation set for instant logout enforcement
+const revokedSessionIds = new Set<string>();
+
 async function resolveAuth(req: Request): Promise<AuthContext | null> {
   const token = extractToken(req);
   if (!token) return null;
   const store = getStorage();
+
+  // 1. Primary path: verify HMAC-SHA256 signed session token
+  // Works reliably across serverless instances and during storage transitions
+  const signed = verifySignedSessionToken(token);
+  if (signed) {
+    if (revokedSessionIds.has(signed.sid)) {
+      return null;
+    }
+
+    if (signed.role === 'admin') {
+      const admins = await store.getAdmins();
+      const admin = admins.find((a) => a.id === signed.uid && a.isActive);
+      if (!admin) return null;
+      return {
+        userId: admin.id,
+        role: 'admin',
+        email: admin.email,
+        name: admin.fullName,
+        sessionId: signed.sid,
+      };
+    }
+
+    const employees = await store.getEmployees();
+    const emp = employees.find((e) => e.id === signed.uid);
+    if (!emp || emp.employmentStatus === 'inactive') return null;
+    return {
+      userId: emp.id,
+      role: 'employee',
+      email: emp.email,
+      name: emp.fullName,
+      sessionId: signed.sid,
+    };
+  }
+
+  // 2. Fallback path: verify legacy opaque session tokens stored in backend
   const tokenHash = hashToken(token);
   const sessions = await store.getSessions();
   const session = sessions.find((s) => s.tokenHash === tokenHash);
   if (!session) return null;
+  if (revokedSessionIds.has(session.id)) return null;
   if (new Date(session.expiresAt).getTime() <= Date.now()) {
     return null;
   }
@@ -137,18 +177,18 @@ async function resolveAuth(req: Request): Promise<AuthContext | null> {
       name: admin.fullName,
       sessionId: session.id,
     };
-  } else {
-    const employees = await store.getEmployees();
-    const emp = employees.find((e) => e.id === session.userId);
-    if (!emp || emp.employmentStatus === 'inactive') return null;
-    return {
-      userId: emp.id,
-      role: 'employee',
-      email: emp.email,
-      name: emp.fullName,
-      sessionId: session.id,
-    };
   }
+
+  const employees = await store.getEmployees();
+  const emp = employees.find((e) => e.id === session.userId);
+  if (!emp || emp.employmentStatus === 'inactive') return null;
+  return {
+    userId: emp.id,
+    role: 'employee',
+    email: emp.email,
+    name: emp.fullName,
+    sessionId: session.id,
+  };
 }
 
 async function createSession(
@@ -157,23 +197,41 @@ async function createSession(
   user: {id: string; role: UserRole; email: string},
 ): Promise<string> {
   const store = getStorage();
-  const {token, tokenHash} = generateSessionToken();
+  const sid = crypto.randomUUID();
   const now = Date.now();
-  const existing = (await store.getSessions()).filter(
-    (s) => new Date(s.expiresAt).getTime() > now,
-  );
-  const record: SessionRecord = {
-    id: crypto.randomUUID(),
-    tokenHash,
-    userId: user.id,
+  const exp = now + SESSION_TTL_MS;
+  const token = signSessionToken({
+    sid,
+    uid: user.id,
     role: user.role,
     email: user.email,
-    createdAt: new Date(now).toISOString(),
-    expiresAt: new Date(now + SESSION_TTL_MS).toISOString(),
-    ip: req.clientIp || '0.0.0.0',
-    userAgent: sanitizeText(String(req.headers['user-agent'] || ''), 240),
-  };
-  await store.saveSessions([record, ...existing].slice(0, 500));
+    iat: now,
+    exp,
+  });
+  const tokenHash = hashToken(token);
+
+  try {
+    const existing = (await store.getSessions()).filter(
+      (s) => new Date(s.expiresAt).getTime() > now,
+    );
+    const record: SessionRecord = {
+      id: sid,
+      tokenHash,
+      userId: user.id,
+      role: user.role,
+      email: user.email,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(exp).toISOString(),
+      ip: req.clientIp || '0.0.0.0',
+      userAgent: sanitizeText(String(req.headers['user-agent'] || ''), 240),
+    };
+    await store.saveSessions([record, ...existing].slice(0, 500));
+  } catch (err) {
+    // Do not block login if writing audit session record encounters transient Sheets latency;
+    // the HMAC-signed session token remains valid and verifiable.
+    console.error('[Session record warning]', (err as Error).message);
+  }
+
   setSessionCookie(res, token);
   return token;
 }
@@ -624,10 +682,16 @@ export function createApiRouter(): express.Router {
     try {
       const token = extractToken(req);
       if (token) {
+        const signed = verifySignedSessionToken(token);
+        if (signed) {
+          revokedSessionIds.add(signed.sid);
+        }
         const store = getStorage();
         const tokenHash = hashToken(token);
         const sessions = await store.getSessions();
-        await store.saveSessions(sessions.filter((s) => s.tokenHash !== tokenHash));
+        await store.saveSessions(
+          sessions.filter((s) => s.tokenHash !== tokenHash && (!signed || s.id !== signed.sid)),
+        );
       }
       clearSessionCookie(res);
       res.json({ok: true});

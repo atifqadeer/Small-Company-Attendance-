@@ -70,9 +70,75 @@ export async function verifyPassword(
   return bcrypt.compare(password, hash);
 }
 
+export interface SignedSessionPayload {
+  sid: string;
+  uid: string;
+  role: 'admin' | 'employee';
+  email: string;
+  iat: number;
+  exp: number;
+}
+
+function getSessionSigningKey(): Buffer {
+  const configured =
+    process.env.SESSION_SECRET?.trim() ||
+    process.env.CREDENTIALS_ENCRYPTION_KEY?.trim();
+  if (!configured) {
+    return EPHEMERAL_KEY;
+  }
+  return crypto.createHash('sha256').update(`session:${configured}`).digest();
+}
+
 export function generateSessionToken(): {token: string; tokenHash: string} {
   const token = crypto.randomBytes(32).toString('base64url');
   return {token, tokenHash: hashToken(token)};
+}
+
+export function signSessionToken(payload: SignedSessionPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(`s1.${encoded}`)
+    .digest('base64url');
+  return `s1.${encoded}.${sig}`;
+}
+
+export function verifySignedSessionToken(token: string): SignedSessionPayload | null {
+  if (!token.startsWith('s1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(`s1.${encoded}`)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length) return null;
+  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SignedSessionPayload;
+    if (
+      !parsed ||
+      typeof parsed.sid !== 'string' ||
+      typeof parsed.uid !== 'string' ||
+      (parsed.role !== 'admin' && parsed.role !== 'employee') ||
+      typeof parsed.email !== 'string' ||
+      typeof parsed.exp !== 'number'
+    ) {
+      return null;
+    }
+    if (parsed.exp <= Date.now()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 export function hashToken(token: string): string {
