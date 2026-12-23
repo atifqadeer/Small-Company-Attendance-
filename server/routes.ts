@@ -400,6 +400,7 @@ export function createApiRouter(): express.Router {
       const currentSettings = await store.getSettings();
       const settings: AppSettings = {
         ...currentSettings,
+        storageProvider: store.provider,
         workingDays: Array.from(new Set(data.workingDays)).sort(),
         officeOpeningTime: data.officeOpeningTime,
         officeClosingTime: data.officeClosingTime,

@@ -519,7 +519,7 @@ export function DatabaseSettingsSection({
 
   useEffect(() => {
     if (bundle?.settings) {
-      setProvider(bundle.settings.storageProvider);
+      setProvider(bundle.storageStatus.provider);
       setServiceAccountEmail(bundle.settings.googleSheets.serviceAccountEmail || '');
       setSpreadsheetId(bundle.settings.googleSheets.spreadsheetId || '');
       setSpreadsheetUrl(bundle.settings.googleSheets.spreadsheetUrl || '');

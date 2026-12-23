@@ -218,7 +218,9 @@ export class MySqlStorageAdapter implements StorageAdapter {
     await this.saveEmployees(backup.data.employees || []);
     await this.saveAttendance(backup.data.attendance || []);
     await this.saveCorrections(backup.data.corrections || []);
-    await this.saveSettings(backup.data.settings);
+    if (backup.data.settings) {
+      await this.saveSettings(backup.data.settings);
+    }
     await this.saveAuditLogs(backup.data.auditLogs || []);
   }
 
