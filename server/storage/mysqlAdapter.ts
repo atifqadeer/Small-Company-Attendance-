@@ -149,13 +149,33 @@ export class MySqlStorageAdapter implements StorageAdapter {
   }
 
   private async write<T>(collection: Collection, value: T): Promise<void> {
+    await this.writeBatch([{collection, value}]);
+  }
+
+  private async writeBatch(entries: Array<{collection: Collection; value: unknown}>): Promise<void> {
     if (!this.initialized) await this.init();
     const next = this.writeQueue.catch(() => undefined).then(async () => {
-      await this.pool.execute(
-        `INSERT INTO timemark_storage (collection, payload) VALUES (?, ?)
-         ON DUPLICATE KEY UPDATE payload = VALUES(payload)`,
-        [collection, JSON.stringify(value)],
-      );
+      const connection = await this.pool.getConnection();
+      try {
+        await connection.beginTransaction();
+        for (const {collection, value} of entries) {
+          await connection.execute(
+            `INSERT INTO timemark_storage (collection, payload) VALUES (?, ?)
+             ON DUPLICATE KEY UPDATE payload = VALUES(payload)`,
+            [collection, JSON.stringify(value)],
+          );
+        }
+        await connection.commit();
+      } catch (error) {
+        try {
+          await connection.rollback();
+        } catch {
+          // Surface the original failure; the connection is discarded on release.
+        }
+        throw error;
+      } finally {
+        connection.release();
+      }
     });
     this.writeQueue = next;
     await next;
@@ -212,16 +232,21 @@ export class MySqlStorageAdapter implements StorageAdapter {
     }
     const checksum = crypto.createHash('sha256').update(JSON.stringify(backup.data)).digest('hex');
     if (checksum !== backup.checksum) throw new Error('Backup checksum verification failed.');
-    await this.saveCompany(backup.data.company as CompanyInfo);
-    await this.saveAdmins(backup.data.admins || []);
-    await this.saveDepartments(backup.data.departments || []);
-    await this.saveEmployees(backup.data.employees || []);
-    await this.saveAttendance(backup.data.attendance || []);
-    await this.saveCorrections(backup.data.corrections || []);
+
+    const entries: Array<{collection: Collection; value: unknown}> = [
+      {collection: 'company', value: backup.data.company},
+      {collection: 'admins', value: backup.data.admins || []},
+      {collection: 'departments', value: backup.data.departments || []},
+      {collection: 'employees', value: backup.data.employees || []},
+      {collection: 'attendance', value: backup.data.attendance || []},
+      {collection: 'corrections', value: backup.data.corrections || []},
+    ];
     if (backup.data.settings) {
-      await this.saveSettings(backup.data.settings);
+      entries.push({collection: 'settings', value: backup.data.settings});
     }
-    await this.saveAuditLogs(backup.data.auditLogs || []);
+    entries.push({collection: 'audit_logs', value: backup.data.auditLogs || []});
+
+    await this.writeBatch(entries);
   }
 
   async close(): Promise<void> {
