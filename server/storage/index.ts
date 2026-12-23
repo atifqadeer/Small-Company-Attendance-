@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import type {AppSettings, AuditLog, UserRole} from '../types.ts';
 import {FileStorageAdapter} from './fileAdapter.ts';
-import type {StorageAdapter} from './interface.ts';
+import {createDefaultSettings, isServerlessRuntime, type StorageAdapter} from './interface.ts';
 import {
   GoogleSheetsStorageAdapter,
   resolveSheetsConfigFromSettings,
@@ -10,11 +10,39 @@ import {
 const fileAdapter = new FileStorageAdapter();
 let activeAdapter: StorageAdapter = fileAdapter;
 let initialized = false;
+let initPromise: Promise<StorageAdapter> | null = null;
 
-export async function initializeStorage(): Promise<StorageAdapter> {
-  if (initialized) return activeAdapter;
+async function doInitializeStorage(): Promise<StorageAdapter> {
+  const envDefaults = createDefaultSettings();
+  const envSheetsConfig = resolveSheetsConfigFromSettings(envDefaults);
 
-  // Always initialize local bootstrap settings file first in dev/persistent environments
+  // On serverless platforms (e.g. Vercel), check env-configured Google Sheets FIRST
+  // so we never crash trying to write to a read-only working directory.
+  if (
+    process.env.STORAGE_PROVIDER === 'google_sheets' ||
+    (isServerlessRuntime() && envSheetsConfig)
+  ) {
+    if (envSheetsConfig) {
+      const sheets = new GoogleSheetsStorageAdapter(envSheetsConfig);
+      try {
+        await sheets.init();
+        activeAdapter = sheets;
+        initialized = true;
+        return activeAdapter;
+      } catch (err) {
+        console.error(
+          '[Storage] Failed to initialize env-configured Google Sheets adapter:',
+          (err as Error).message,
+        );
+      }
+    } else if (process.env.STORAGE_PROVIDER === 'google_sheets') {
+      console.error(
+        '[Storage] STORAGE_PROVIDER=google_sheets is set, but GOOGLE_SERVICE_ACCOUNT_EMAIL, GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY, or GOOGLE_SHEETS_SPREADSHEET_ID is missing.',
+      );
+    }
+  }
+
+  // Initialize local / tmp TXT-JSON bootstrap storage safely
   await fileAdapter.init();
   const localSettings = await fileAdapter.getSettings();
 
@@ -42,6 +70,17 @@ export async function initializeStorage(): Promise<StorageAdapter> {
 
   initialized = true;
   return activeAdapter;
+}
+
+export function initializeStorage(): Promise<StorageAdapter> {
+  if (initialized) return Promise.resolve(activeAdapter);
+  if (!initPromise) {
+    initPromise = doInitializeStorage().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
 }
 
 export function getStorage(): StorageAdapter {
@@ -86,8 +125,13 @@ export async function switchActiveStorage(
     await next.saveSettings(settings);
   }
 
-  // Keep bootstrap provider pointer synced in local file storage so restarts honor selection
-  await fileAdapter.saveSettings(settings);
+  // Keep bootstrap provider pointer synced locally when writable (non-fatal on serverless)
+  try {
+    await fileAdapter.saveSettings(settings);
+  } catch {
+    // Ignore bootstrap sync failure on read-only serverless filesystems
+  }
+
   activeAdapter = next;
   return activeAdapter;
 }
@@ -116,7 +160,6 @@ export async function recordAuditLog(params: {
     ip: params.ip,
     createdAt: new Date().toISOString(),
   };
-  // Keep latest 2000 audit log entries for bounded performance
   const updated = [entry, ...logs].slice(0, 2000);
   await store.saveAuditLogs(updated);
 }

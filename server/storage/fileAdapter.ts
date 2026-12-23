@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import fsp from 'fs/promises';
+import os from 'os';
 import path from 'path';
 import type {
   AdminUser,
@@ -35,13 +36,23 @@ const FILE_NAMES = {
 
 type FileKey = keyof typeof FILE_NAMES;
 
+function resolveDefaultStorageDir(): string {
+  if (process.env.STORAGE_DIR?.trim()) {
+    return path.resolve(process.env.STORAGE_DIR.trim());
+  }
+  if (isServerlessRuntime()) {
+    return path.join(os.tmpdir(), 'timemark-storage');
+  }
+  return path.resolve('./storage');
+}
+
 export class FileStorageAdapter implements StorageAdapter {
   readonly provider = 'file' as const;
   private readonly baseDir: string;
   private readonly queues = new Map<string, Promise<unknown>>();
 
   constructor(customDir?: string) {
-    this.baseDir = path.resolve(customDir || process.env.STORAGE_DIR || './storage');
+    this.baseDir = customDir ? path.resolve(customDir) : resolveDefaultStorageDir();
   }
 
   private resolveSafePath(fileName: string): string {
@@ -168,12 +179,14 @@ export class FileStorageAdapter implements StorageAdapter {
       provider: 'file',
       isServerless,
       serverlessWarning: isServerless
-        ? 'Local TXT/JSON file storage is not persistent on Vercel/serverless platforms. Switch to Google Sheets or attach a persistent external database before deploying to production.'
+        ? 'You are running on a serverless platform (Vercel) where temporary file storage (/tmp) resets between cold starts. Connect Google Sheets below (and set GOOGLE_SERVICE_ACCOUNT_EMAIL, GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY, and GOOGLE_SHEETS_SPREADSHEET_ID in Vercel Environment Variables) for permanent storage.'
         : null,
       healthy,
-      message: healthy
-        ? 'TXT/JSON atomic file storage is initialized and verified.'
-        : 'One or more storage files are missing and will be recreated automatically.',
+      message: isServerless
+        ? 'Using temporary /tmp file storage (non-persistent). Configure Google Sheets for production.'
+        : healthy
+          ? 'TXT/JSON atomic file storage is initialized and verified.'
+          : 'One or more storage files are missing and will be recreated automatically.',
       fileDirectory: this.baseDir,
       files,
     };

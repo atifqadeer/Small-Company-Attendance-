@@ -41,9 +41,31 @@ A full-stack, installable Progressive Web App (PWA) for managing employees, trac
    - `SESSION_SECRET` (32+ random characters)
 5. Or open **Admin Dashboard → Database Settings**, enter your Service Account email, Private Key, and Spreadsheet ID/URL, click **Verify Credentials & Bootstrap Sheets**, and activate Google Sheets storage (with optional data migration from TXT/JSON).
 
-## Important Deployment Note
+## Deploying to Vercel
 
-Serverless platforms (such as Vercel) do **not** provide persistent writable local filesystems. Always configure **Google Sheets** (or attach a persistent external database) for production deployments, and set `TRUSTED_PROXY_COUNT` accurately for your hosting provider so IP restrictions evaluate the true client IP address.
+This project includes `vercel.json` and the serverless API handler at `api/index.ts`:
+
+- Frontend static build (`dist/`) is served directly by Vercel CDN, including PWA assets (`/sw.js`, `/manifest.webmanifest`, icons, and `/offline.html`).
+- All `/api/*` requests are routed to the Express serverless function in `api/index.ts` (sharing `server/app.ts` with local development).
+- Serverless storage reads environment-configured Google Sheets credentials **first** so it never attempts to write to a read-only filesystem on cold start. If Google Sheets is not configured yet, it falls back to temporary `/tmp/timemark-storage` (ephemeral, resets across cold starts) so the app stays reachable until you connect Google Sheets.
+
+### Vercel Setup Steps
+
+1. Push this repository to GitHub and import it into Vercel.
+2. Confirm Vercel settings (auto-detected from `vercel.json`):
+   - **Framework Preset**: Vite
+   - **Build Command**: `npm run build`
+   - **Output Directory**: `dist`
+3. Add the following **Environment Variables** in Vercel Project Settings → Environment Variables:
+   - `STORAGE_PROVIDER` = `google_sheets`
+   - `GOOGLE_SERVICE_ACCOUNT_EMAIL` = your Google Service Account email
+   - `GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY` = full PEM private key (keep `\n` escapes)
+   - `GOOGLE_SHEETS_SPREADSHEET_ID` = your spreadsheet ID (shared with the Service Account as Editor)
+   - `CREDENTIALS_ENCRYPTION_KEY` = random 32+ character string
+   - `SESSION_SECRET` = random 32+ character string
+   - `TRUSTED_PROXY_COUNT` = `1`
+4. Deploy (or redeploy after adding env vars).
+5. Open your Vercel URL and complete the **Company Setup Wizard**. All records will persist in your Google Sheet.
 
 ## PWA Installation
 

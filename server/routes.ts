@@ -18,6 +18,7 @@ import {
   clearLoginFailures,
   clearSessionCookie,
   csvEscape,
+  decryptSecret,
   encryptSecret,
   extractClientIp,
   generateSessionToken,
@@ -2226,7 +2227,6 @@ export function createApiRouter(): express.Router {
 
       let privateKey = String(req.body.privateKey || '').trim();
       if (!privateKey && existing.googleSheets.privateKeyEncrypted) {
-        const {decryptSecret} = await import('./security.ts');
         privateKey = decryptSecret(existing.googleSheets.privateKeyEncrypted);
       }
       if (!privateKey) {

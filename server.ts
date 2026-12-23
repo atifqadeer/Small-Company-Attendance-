@@ -3,18 +3,14 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import {createServer as createViteServer} from 'vite';
-import {createApiRouter} from './server/routes.ts';
+import {createApiApp} from './server/app.ts';
 import {initializeStorage} from './server/storage/index.ts';
 
 async function startServer() {
   const port = Number(process.env.PORT) || 3000;
-  const app = express();
-  app.disable('x-powered-by');
+  const app = createApiApp();
 
   await initializeStorage();
-
-  // Mount API routes before Vite middlewares
-  app.use('/api', createApiRouter());
 
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(process.cwd(), 'dist');
