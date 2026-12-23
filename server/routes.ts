@@ -38,7 +38,12 @@ import {
   verifyPassword,
   withPunchLock,
 } from './security.ts';
-import {getStorage, recordAuditLog, switchActiveStorage} from './storage/index.ts';
+import {
+  createMySqlStorageAdapterForSettings,
+  getStorage,
+  recordAuditLog,
+  switchActiveStorage,
+} from './storage/index.ts';
 import {
   extractSpreadsheetId,
   verifyAndBootstrapSpreadsheet,
@@ -97,7 +102,61 @@ function publicSettings(settings: AppSettings) {
       spreadsheetUrl: settings.googleSheets.spreadsheetUrl,
       worksheets: settings.googleSheets.worksheets,
     },
+    mysql: {
+      host: settings.mysql?.host || '',
+      port: settings.mysql?.port || 3306,
+      user: settings.mysql?.user || '',
+      hasPassword: Boolean(
+        settings.mysql?.passwordEncrypted ||
+          process.env.MYSQL_PASSWORD?.trim() ||
+          process.env.MYSQL_URL?.trim(),
+      ),
+      database: settings.mysql?.database || '',
+      ssl: Boolean(settings.mysql?.ssl),
+    },
     encryptionKeyConfigured: isEncryptionKeyConfigured(),
+  };
+}
+
+function mergeMySqlSettings(
+  existing: AppSettings,
+  body: Record<string, unknown>,
+): {mysql: AppSettings['mysql']; passwordUpdated: boolean} {
+  const previous = existing.mysql ?? {
+    host: '',
+    port: 3306,
+    user: '',
+    passwordEncrypted: '',
+    database: '',
+    ssl: false,
+  };
+
+  let port = previous.port || 3306;
+  const rawPort = body.mysqlPort;
+  if (rawPort !== undefined && rawPort !== null && String(rawPort).trim() !== '') {
+    const text = String(rawPort).trim();
+    const parsed = /^\d+$/.test(text) ? Number.parseInt(text, 10) : NaN;
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      throw new Error('MySQL port must be a whole number between 1 and 65535.');
+    }
+    port = parsed;
+  }
+
+  const rawPassword = typeof body.mysqlPassword === 'string' ? body.mysqlPassword.trim() : '';
+  const passwordUpdated = rawPassword.length > 0;
+  const asString = (value: unknown, fallback: string) =>
+    value === undefined || value === null ? fallback : String(value);
+
+  return {
+    mysql: {
+      host: sanitizeText(asString(body.mysqlHost, previous.host || ''), 255),
+      port,
+      user: sanitizeText(asString(body.mysqlUser, previous.user || ''), 128),
+      passwordEncrypted: passwordUpdated ? encryptSecret(rawPassword) : previous.passwordEncrypted,
+      database: sanitizeText(asString(body.mysqlDatabase, previous.database || ''), 64),
+      ssl: typeof body.mysqlSsl === 'boolean' ? body.mysqlSsl : previous.ssl,
+    },
+    passwordUpdated,
   };
 }
 
@@ -2265,6 +2324,34 @@ export function createApiRouter(): express.Router {
     }
   });
 
+  router.post('/admin/settings/mysql/test', requireAdmin, async (req, res) => {
+    let probe: ReturnType<typeof createMySqlStorageAdapterForSettings> | null = null;
+    try {
+      const store = getStorage();
+      const existing = await store.getSettings();
+      const {mysql} = mergeMySqlSettings(existing, req.body || {});
+      probe = createMySqlStorageAdapterForSettings({...existing, mysql});
+      await probe.init();
+      const status = await probe.getStatus();
+      await probe.close();
+      probe = null;
+      res.json({
+        ok: status.healthy,
+        message: status.message,
+        database: status.mysqlDatabase,
+      });
+    } catch (err) {
+      if (probe) {
+        try {
+          await probe.close();
+        } catch {
+          // Ignore cleanup failure on a failed probe.
+        }
+      }
+      res.status(400).json({error: (err as Error).message || 'MySQL verification failed.'});
+    }
+  });
+
   router.put('/admin/settings/database', requireAdmin, async (req, res) => {
     try {
       const store = getStorage();
@@ -2275,7 +2362,6 @@ export function createApiRouter(): express.Router {
         return;
       }
       const provider = requestedProvider as AppSettings['storageProvider'];
-      const migrateData = Boolean(req.body.migrateData);
 
       const newPrivateKeyRaw = typeof req.body.privateKey === 'string' ? req.body.privateKey.trim() : '';
       const privateKeyEncrypted = newPrivateKeyRaw
@@ -2285,6 +2371,8 @@ export function createApiRouter(): express.Router {
       const spreadsheetId = extractSpreadsheetId(
         String(req.body.spreadsheetId ?? existing.googleSheets.spreadsheetId ?? ''),
       );
+
+      const mysqlUpdate = mergeMySqlSettings(existing, req.body || {});
 
       const updated: AppSettings = {
         ...existing,
@@ -2305,8 +2393,27 @@ export function createApiRouter(): express.Router {
             ...(req.body.worksheets || {}),
           },
         },
+        mysql: mysqlUpdate.mysql,
         updatedAt: new Date().toISOString(),
       };
+
+      const providerChanged = existing.storageProvider !== provider;
+      const mysqlChanged =
+        provider === 'mysql' &&
+        (existing.mysql?.host !== updated.mysql.host ||
+          existing.mysql?.port !== updated.mysql.port ||
+          existing.mysql?.user !== updated.mysql.user ||
+          existing.mysql?.database !== updated.mysql.database ||
+          existing.mysql?.ssl !== updated.mysql.ssl ||
+          mysqlUpdate.passwordUpdated);
+      const googleChanged =
+        provider === 'google_sheets' &&
+        (existing.googleSheets.serviceAccountEmail !== updated.googleSheets.serviceAccountEmail ||
+          existing.googleSheets.spreadsheetId !== updated.googleSheets.spreadsheetId ||
+          existing.googleSheets.spreadsheetUrl !== updated.googleSheets.spreadsheetUrl ||
+          existing.googleSheets.privateKeyEncrypted !== updated.googleSheets.privateKeyEncrypted);
+      const migrateData =
+        providerChanged || mysqlChanged || googleChanged || Boolean(req.body.migrateData);
 
       const nextStore = await switchActiveStorage(updated, migrateData);
       const status = await nextStore.getStatus();
@@ -2318,13 +2425,14 @@ export function createApiRouter(): express.Router {
         action: 'settings.storage_switched',
         targetType: 'settings',
         targetId: updated.id,
-        details: `Active storage provider set to ${provider}${migrateData ? ' (with data migration)' : ''}`,
+        details: `Active storage provider set to ${provider}${migrateData ? ' with full data migration' : ''}`,
         ip: req.clientIp || '0.0.0.0',
       });
 
       res.json({
         settings: publicSettings(updated),
         storageStatus: status,
+        migrated: migrateData,
       });
     } catch (err) {
       res.status(400).json({error: (err as Error).message || 'Unable to switch storage provider.'});

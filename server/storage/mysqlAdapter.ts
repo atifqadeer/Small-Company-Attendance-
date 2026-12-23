@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import {createPool, type Pool} from 'mysql2/promise';
+import {createConnection, createPool, type Pool} from 'mysql2/promise';
 import type {
   AdminUser,
   AppSettings,
@@ -19,25 +19,51 @@ import {
   type StorageStatusInfo,
 } from './interface.ts';
 
-export function createMySqlStorageAdapterFromEnv(): MySqlStorageAdapter {
-  const url = process.env.MYSQL_URL?.trim();
-  const host = process.env.MYSQL_HOST?.trim();
-  const user = process.env.MYSQL_USER?.trim();
-  const database = process.env.MYSQL_DATABASE?.trim();
-  const password = process.env.MYSQL_PASSWORD;
+export interface MySqlConnectionConfig {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+  ssl: boolean;
+  connectionLimit: number;
+}
 
-  if (!url && (!host || !user || !database || password === undefined)) {
-    throw new Error(
-      'MySQL requires MYSQL_URL or MYSQL_HOST, MYSQL_USER, MYSQL_PASSWORD, and MYSQL_DATABASE environment variables.',
-    );
-  }
+const STORAGE_TABLE = 'timemark_storage';
+const DEFAULT_CONNECTION_LIMIT = 5;
 
-  const connectionLimit = Number.parseInt(process.env.MYSQL_CONNECTION_LIMIT || '5', 10);
+export function parseMySqlConnectionLimit(raw?: string): number {
+  const connectionLimit = Number.parseInt(raw?.trim() || String(DEFAULT_CONNECTION_LIMIT), 10);
   if (!Number.isInteger(connectionLimit) || connectionLimit < 1 || connectionLimit > 20) {
     throw new Error('MYSQL_CONNECTION_LIMIT must be an integer between 1 and 20.');
   }
+  return connectionLimit;
+}
 
-  let pool: Pool;
+export function validateMySqlDatabaseName(name: string): string {
+  const trimmed = name.trim();
+  if (!/^[A-Za-z0-9_$-]{1,64}$/.test(trimmed)) {
+    throw new Error(
+      'MySQL database name must be 1-64 characters using only letters, numbers, underscores, dollar signs, or hyphens.',
+    );
+  }
+  return trimmed;
+}
+
+function parsePort(raw: string, label: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${label} must be a whole number between 1 and 65535.`);
+  }
+  const port = Number.parseInt(raw, 10);
+  if (port < 1 || port > 65535) {
+    throw new Error(`${label} must be a whole number between 1 and 65535.`);
+  }
+  return port;
+}
+
+export function parseMySqlEnvConfig(): MySqlConnectionConfig {
+  const connectionLimit = parseMySqlConnectionLimit(process.env.MYSQL_CONNECTION_LIMIT);
+  const url = process.env.MYSQL_URL?.trim();
   if (url) {
     let parsed: URL;
     try {
@@ -48,39 +74,92 @@ export function createMySqlStorageAdapterFromEnv(): MySqlStorageAdapter {
     if (!['mysql:', 'mysqls:'].includes(parsed.protocol) || !parsed.hostname || !parsed.pathname.slice(1)) {
       throw new Error('MYSQL_URL must include a MySQL protocol, host, and database name.');
     }
-    const urlPort = parsed.port ? Number.parseInt(parsed.port, 10) : 3306;
+    const urlPort = parsed.port ? parsePort(parsed.port, 'MYSQL_URL port') : 3306;
     const sslMode = parsed.searchParams.get('ssl-mode')?.toUpperCase();
-    pool = createPool({
+    return {
       host: parsed.hostname,
       port: urlPort,
       user: decodeURIComponent(parsed.username),
       password: decodeURIComponent(parsed.password),
-      database: decodeURIComponent(parsed.pathname.slice(1)),
-      ssl: parsed.protocol === 'mysqls:' || (sslMode && sslMode !== 'DISABLED') ? {} : undefined,
-      waitForConnections: true,
+      database: validateMySqlDatabaseName(decodeURIComponent(parsed.pathname.slice(1))),
+      ssl: parsed.protocol === 'mysqls:' || Boolean(sslMode && sslMode !== 'DISABLED'),
       connectionLimit,
-      queueLimit: 0,
-      enableKeepAlive: true,
-    });
-  } else {
-    const port = Number.parseInt(process.env.MYSQL_PORT || '3306', 10);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error('MYSQL_PORT must be an integer between 1 and 65535.');
-    }
-    pool = createPool({
-      host,
-      port,
-      user,
-      password,
-      database,
-      waitForConnections: true,
-      connectionLimit,
-      queueLimit: 0,
-      enableKeepAlive: true,
-    });
+    };
   }
 
-  return new MySqlStorageAdapter(pool);
+  const host = process.env.MYSQL_HOST?.trim() || '';
+  const user = process.env.MYSQL_USER?.trim() || '';
+  const database = process.env.MYSQL_DATABASE?.trim() || '';
+  const password = process.env.MYSQL_PASSWORD;
+  if (!host || !user || !database || password === undefined) {
+    throw new Error(
+      'MySQL connection requires MYSQL_URL or MYSQL_HOST, MYSQL_USER, MYSQL_PASSWORD, and MYSQL_DATABASE environment variables.',
+    );
+  }
+  const port = parsePort(process.env.MYSQL_PORT?.trim() || '3306', 'MYSQL_PORT');
+  return {
+    host,
+    port,
+    user,
+    password,
+    database: validateMySqlDatabaseName(database),
+    ssl: /^(1|true|yes|require|on)$/i.test(process.env.MYSQL_SSL?.trim() || ''),
+    connectionLimit,
+  };
+}
+
+function normalizeConfig(config: MySqlConnectionConfig): MySqlConnectionConfig {
+  const host = config.host?.trim() || '';
+  if (!host) throw new Error('MySQL host is required.');
+  const user = config.user?.trim() || '';
+  if (!user) throw new Error('MySQL username is required.');
+  const port = Number(config.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('MySQL port must be a whole number between 1 and 65535.');
+  }
+  const connectionLimit = config.connectionLimit;
+  if (!Number.isInteger(connectionLimit) || connectionLimit < 1 || connectionLimit > 20) {
+    throw new Error('MySQL connection limit must be between 1 and 20.');
+  }
+  return {
+    host,
+    port,
+    user,
+    password: typeof config.password === 'string' ? config.password : '',
+    database: validateMySqlDatabaseName(config.database || ''),
+    ssl: Boolean(config.ssl),
+    connectionLimit,
+  };
+}
+
+function isUnknownDatabaseError(error: unknown): boolean {
+  const candidate = error as {code?: string; errno?: number};
+  return candidate?.code === 'ER_BAD_DB_ERROR' || candidate?.errno === 1049;
+}
+
+function formatMySqlError(error: unknown, config: MySqlConnectionConfig): Error {
+  const candidate = error as {code?: string; message?: string};
+  const message = candidate?.message || 'MySQL connection failed.';
+  const code = candidate?.code || '';
+  if (code === 'ER_ACCESS_DENIED_ERROR' || code === 'ER_DBACCESS_DENIED_ERROR') {
+    return new Error(
+      `${message} Check the MySQL username/password and privileges (CREATE DATABASE is required to auto-create a missing database).`,
+    );
+  }
+  if (['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EHOSTUNREACH'].includes(code)) {
+    return new Error(`${message} Could not reach MySQL at ${config.host}:${config.port}.`);
+  }
+  return error instanceof Error ? error : new Error(message);
+}
+
+export function createMySqlStorageAdapterFromEnv(): MySqlStorageAdapter {
+  return new MySqlStorageAdapter(parseMySqlEnvConfig());
+}
+
+export function createMySqlStorageAdapterFromConfig(
+  config: MySqlConnectionConfig,
+): MySqlStorageAdapter {
+  return new MySqlStorageAdapter(config);
 }
 
 const COLLECTIONS = [
@@ -99,32 +178,124 @@ type Collection = (typeof COLLECTIONS)[number];
 
 export class MySqlStorageAdapter implements StorageAdapter {
   readonly provider = 'mysql' as const;
+  private readonly config: MySqlConnectionConfig;
+  private pool: Pool | null = null;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private databaseCreated = false;
+  private tableCreated = false;
   private writeQueue: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly pool: Pool) {}
+  constructor(config: MySqlConnectionConfig) {
+    this.config = normalizeConfig(config);
+  }
+
+  private buildPoolConfig(database?: string) {
+    return {
+      host: this.config.host,
+      port: this.config.port,
+      user: this.config.user,
+      password: this.config.password,
+      ...(database ? {database} : {}),
+      ssl: this.config.ssl ? {} : undefined,
+      waitForConnections: true,
+      connectionLimit: this.config.connectionLimit,
+      queueLimit: 0,
+      enableKeepAlive: true,
+      connectTimeout: 10_000,
+    };
+  }
+
+  private getPool(): Pool {
+    if (!this.pool) {
+      throw new Error('MySQL storage adapter is not initialized.');
+    }
+    return this.pool;
+  }
+
+  private async createDatabase(): Promise<void> {
+    const admin = await createConnection({
+      host: this.config.host,
+      port: this.config.port,
+      user: this.config.user,
+      password: this.config.password,
+      ssl: this.config.ssl ? {} : undefined,
+      connectTimeout: 10_000,
+    });
+    try {
+      const quotedName = `\`${this.config.database.replace(/`/g, '``')}\``;
+      await admin.query(
+        `CREATE DATABASE IF NOT EXISTS ${quotedName} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
+      );
+    } finally {
+      await admin.end().catch(() => undefined);
+    }
+  }
+
+  private async doInit(): Promise<void> {
+    let pool = createPool(this.buildPoolConfig(this.config.database));
+    try {
+      try {
+        await pool.query('SELECT 1');
+      } catch (error) {
+        if (!isUnknownDatabaseError(error)) throw error;
+        await this.createDatabase();
+        this.databaseCreated = true;
+        await pool.end().catch(() => undefined);
+        pool = createPool(this.buildPoolConfig(this.config.database));
+        await pool.query('SELECT 1');
+      }
+
+      const [existingTables] = await pool.query('SHOW TABLES LIKE ?', [STORAGE_TABLE]);
+      this.tableCreated = Array.isArray(existingTables) && existingTables.length === 0;
+
+      await pool.query(
+        `CREATE TABLE IF NOT EXISTS ${STORAGE_TABLE} (
+          collection VARCHAR(32) NOT NULL PRIMARY KEY,
+          payload JSON NOT NULL,
+          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      );
+
+      this.pool = pool;
+      this.initialized = true;
+    } catch (error) {
+      await pool.end().catch(() => undefined);
+      throw formatMySqlError(error, this.config);
+    }
+  }
 
   async init(): Promise<void> {
-    await this.pool.query(
-      `CREATE TABLE IF NOT EXISTS timemark_storage (
-        collection VARCHAR(32) NOT NULL PRIMARY KEY,
-        payload JSON NOT NULL,
-        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
-    );
-    await this.pool.query('SELECT 1');
-    this.initialized = true;
+    if (this.initialized) return;
+    if (!this.initPromise) {
+      this.initPromise = this.doInit().catch((error) => {
+        this.initPromise = null;
+        throw error;
+      });
+    }
+    await this.initPromise;
   }
 
   async getStatus(): Promise<StorageStatusInfo> {
+    const database = this.config.database;
     try {
-      await this.pool.query('SELECT 1');
+      if (!this.initialized) {
+        await this.init();
+      }
+      await this.getPool().query('SELECT 1');
+      const created: string[] = [];
+      if (this.databaseCreated) created.push(`database "${database}"`);
+      if (this.tableCreated) created.push(`table "${STORAGE_TABLE}"`);
       return {
         provider: 'mysql',
         isServerless: isServerlessRuntime(),
         serverlessWarning: null,
         healthy: true,
-        message: 'Connected to MySQL. Storage table is ready.',
+        message:
+          created.length > 0
+            ? `Connected to MySQL database "${database}". Automatically created ${created.join(' and ')}.`
+            : `Connected to MySQL database "${database}". Storage table "${STORAGE_TABLE}" is ready.`,
+        mysqlDatabase: database,
       };
     } catch (error) {
       return {
@@ -133,14 +304,15 @@ export class MySqlStorageAdapter implements StorageAdapter {
         serverlessWarning: null,
         healthy: false,
         message: `MySQL connection failed: ${(error as Error).message}`,
+        mysqlDatabase: database,
       };
     }
   }
 
   private async read<T>(collection: Collection, fallback: T): Promise<T> {
     if (!this.initialized) await this.init();
-    const [rows] = await this.pool.execute<Array<{payload: T | string} & import('mysql2').RowDataPacket>>(
-      'SELECT payload FROM timemark_storage WHERE collection = ?',
+    const [rows] = await this.getPool().execute<Array<{payload: T | string} & import('mysql2').RowDataPacket>>(
+      `SELECT payload FROM ${STORAGE_TABLE} WHERE collection = ?`,
       [collection],
     );
     if (!rows.length) return fallback;
@@ -148,19 +320,19 @@ export class MySqlStorageAdapter implements StorageAdapter {
     return (typeof payload === 'string' ? JSON.parse(payload) : payload) as T;
   }
 
-  private async write<T>(collection: Collection, value: T): Promise<void> {
-    await this.writeBatch([{collection, value}]);
+  private write<T>(collection: Collection, value: T): Promise<void> {
+    return this.writeBatch([{collection, value}]);
   }
 
   private async writeBatch(entries: Array<{collection: Collection; value: unknown}>): Promise<void> {
     if (!this.initialized) await this.init();
     const next = this.writeQueue.catch(() => undefined).then(async () => {
-      const connection = await this.pool.getConnection();
+      const connection = await this.getPool().getConnection();
       try {
         await connection.beginTransaction();
         for (const {collection, value} of entries) {
           await connection.execute(
-            `INSERT INTO timemark_storage (collection, payload) VALUES (?, ?)
+            `INSERT INTO ${STORAGE_TABLE} (collection, payload) VALUES (?, ?)
              ON DUPLICATE KEY UPDATE payload = VALUES(payload)`,
             [collection, JSON.stringify(value)],
           );
@@ -200,7 +372,24 @@ export class MySqlStorageAdapter implements StorageAdapter {
   saveCorrections(value: CorrectionRequest[]): Promise<void> { return this.write('corrections', value); }
 
   async getSettings(): Promise<AppSettings> {
-    return {...createDefaultSettings(), ...(await this.read<Partial<AppSettings>>('settings', {}))};
+    const defaults = createDefaultSettings();
+    const saved = await this.read<Partial<AppSettings>>('settings', {});
+    return {
+      ...defaults,
+      ...saved,
+      googleSheets: {
+        ...defaults.googleSheets,
+        ...(saved.googleSheets || {}),
+        worksheets: {
+          ...defaults.googleSheets.worksheets,
+          ...(saved.googleSheets?.worksheets || {}),
+        },
+      },
+      mysql: {
+        ...defaults.mysql,
+        ...(saved.mysql || {}),
+      },
+    };
   }
   async saveSettings(value: AppSettings): Promise<AppSettings> {
     await this.write('settings', value);
@@ -250,6 +439,12 @@ export class MySqlStorageAdapter implements StorageAdapter {
   }
 
   async close(): Promise<void> {
-    await this.pool.end();
+    const pool = this.pool;
+    this.pool = null;
+    this.initialized = false;
+    this.initPromise = null;
+    if (pool) {
+      await pool.end().catch(() => undefined);
+    }
   }
 }

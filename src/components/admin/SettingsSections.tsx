@@ -512,10 +512,17 @@ export function DatabaseSettingsSection({
   const [privateKey, setPrivateKey] = useState('');
   const [spreadsheetId, setSpreadsheetId] = useState('');
   const [spreadsheetUrl, setSpreadsheetUrl] = useState('');
-  const [migrateData, setMigrateData] = useState(true);
+  const [mysqlHost, setMysqlHost] = useState('');
+  const [mysqlPort, setMysqlPort] = useState('3306');
+  const [mysqlUser, setMysqlUser] = useState('');
+  const [mysqlPassword, setMysqlPassword] = useState('');
+  const [mysqlDatabase, setMysqlDatabase] = useState('');
+  const [mysqlSsl, setMysqlSsl] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [testingMysql, setTestingMysql] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<{ok: boolean; text: string} | null>(null);
+  const [mysqlTestResult, setMysqlTestResult] = useState<{ok: boolean; text: string} | null>(null);
 
   useEffect(() => {
     if (bundle?.settings) {
@@ -523,6 +530,11 @@ export function DatabaseSettingsSection({
       setServiceAccountEmail(bundle.settings.googleSheets.serviceAccountEmail || '');
       setSpreadsheetId(bundle.settings.googleSheets.spreadsheetId || '');
       setSpreadsheetUrl(bundle.settings.googleSheets.spreadsheetUrl || '');
+      setMysqlHost(bundle.settings.mysql.host || '');
+      setMysqlPort(String(bundle.settings.mysql.port || 3306));
+      setMysqlUser(bundle.settings.mysql.user || '');
+      setMysqlDatabase(bundle.settings.mysql.database || '');
+      setMysqlSsl(Boolean(bundle.settings.mysql.ssl));
     }
   }, [bundle]);
 
@@ -550,11 +562,37 @@ export function DatabaseSettingsSection({
     }
   };
 
+  const handleTestMysql = async () => {
+    setTestingMysql(true);
+    setMysqlTestResult(null);
+    try {
+      const res = await apiRequest<{message: string}>('/api/admin/settings/mysql/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          mysqlHost: mysqlHost.trim(),
+          mysqlPort: mysqlPort.trim(),
+          mysqlUser: mysqlUser.trim(),
+          mysqlPassword: mysqlPassword.trim(),
+          mysqlDatabase: mysqlDatabase.trim(),
+          mysqlSsl,
+        }),
+      });
+      setMysqlTestResult({ok: true, text: res.message});
+      notify('success', res.message);
+    } catch (err) {
+      const msg = (err as Error).message;
+      setMysqlTestResult({ok: false, text: msg});
+      notify('error', msg);
+    } finally {
+      setTestingMysql(false);
+    }
+  };
+
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
-      await apiRequest('/api/admin/settings/database', {
+      const res = await apiRequest<{migrated?: boolean}>('/api/admin/settings/database', {
         method: 'PUT',
         body: JSON.stringify({
           storageProvider: provider,
@@ -562,12 +600,23 @@ export function DatabaseSettingsSection({
           privateKey: privateKey.trim(),
           spreadsheetId: spreadsheetId.trim(),
           spreadsheetUrl: spreadsheetUrl.trim(),
-          migrateData,
+          mysqlHost: mysqlHost.trim(),
+          mysqlPort: mysqlPort.trim(),
+          mysqlUser: mysqlUser.trim(),
+          mysqlPassword: mysqlPassword.trim(),
+          mysqlDatabase: mysqlDatabase.trim(),
+          mysqlSsl,
         }),
       });
       setPrivateKey('');
+      setMysqlPassword('');
       const providerName = provider === 'google_sheets' ? 'Google Sheets' : provider === 'mysql' ? 'MySQL' : 'TXT/JSON File Storage';
-      notify('success', `Active storage switched to ${providerName}.`);
+      notify(
+        'success',
+        res.migrated
+          ? `Active storage switched to ${providerName}. All existing data was migrated.`
+          : `Storage settings saved (${providerName}).`,
+      );
       await reload();
     } catch (err) {
       notify('error', (err as Error).message);
@@ -616,7 +665,7 @@ export function DatabaseSettingsSection({
         <div>
           <h2 className="text-base font-bold text-slate-900">Storage Provider</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Active: <strong className="text-slate-800">{bundle.storageStatus.provider === 'google_sheets' ? 'Google Sheets API' : bundle.storageStatus.provider === 'mysql' ? 'MySQL' : 'TXT/JSON Local Files'}</strong> · {bundle.storageStatus.message}
+            Active: <strong className="text-slate-800">{bundle.storageStatus.provider === 'google_sheets' ? 'Google Sheets API' : bundle.storageStatus.provider === 'mysql' ? `MySQL${bundle.storageStatus.mysqlDatabase ? ` (${bundle.storageStatus.mysqlDatabase})` : ''}` : 'TXT/JSON Local Files'}</strong> · {bundle.storageStatus.message}
           </p>
         </div>
 
@@ -630,7 +679,7 @@ export function DatabaseSettingsSection({
             )}
           >
             <p className="text-sm font-semibold text-slate-900">TXT/JSON File Storage</p>
-            <p className="mt-1 text-xs text-slate-500">Atomic writes with mutex locking in ./storage/*.txt (local dev / persistent disk).</p>
+            <p className="mt-1 text-xs text-slate-500">Atomic writes to ./storage/*.txt files (local dev / persistent disk).</p>
           </button>
           <button
             type="button"
@@ -652,13 +701,116 @@ export function DatabaseSettingsSection({
             )}
           >
             <p className="text-sm font-semibold text-slate-900">MySQL</p>
-            <p className="mt-1 text-xs text-slate-500">Durable SQL storage for hosted and self-managed MySQL databases.</p>
+            <p className="mt-1 text-xs text-slate-500">Durable SQL storage. Creates the database and tables automatically.</p>
           </button>
         </div>
 
         {provider === 'mysql' && (
-          <div className="rounded-xl border border-blue-100 bg-blue-50/60 p-4 text-xs leading-relaxed text-slate-700">
-            Configure server-side environment variables before activating MySQL: <code>STORAGE_PROVIDER=mysql</code> and either <code>MYSQL_URL</code> or <code>MYSQL_HOST</code>, <code>MYSQL_PORT</code>, <code>MYSQL_USER</code>, <code>MYSQL_PASSWORD</code>, and <code>MYSQL_DATABASE</code>. Credentials are never sent to the browser. Save &amp; Activate verifies the connection and creates the storage table.
+          <div className="space-y-4 pt-3 border-t border-slate-100">
+            <div className="rounded-xl border border-blue-100 bg-blue-50/60 p-4 text-xs leading-relaxed text-slate-700">
+              Enter your MySQL connection details. Save &amp; Activate creates the database and storage table if they do not exist, then migrates all existing records into MySQL. Credentials are encrypted server-side and never returned to the browser. Leave blank to use server environment variables (<code>MYSQL_URL</code> or <code>MYSQL_*</code>).
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="mysql-host" className="block text-xs font-semibold text-slate-700 mb-1.5">Host</label>
+                <input
+                  id="mysql-host"
+                  type="text"
+                  value={mysqlHost}
+                  onChange={(e) => setMysqlHost(e.target.value)}
+                  placeholder="127.0.0.1 or db.example.com"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="mysql-port" className="block text-xs font-semibold text-slate-700 mb-1.5">Port</label>
+                <input
+                  id="mysql-port"
+                  type="text"
+                  inputMode="numeric"
+                  value={mysqlPort}
+                  onChange={(e) => setMysqlPort(e.target.value)}
+                  placeholder="3306"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="mysql-database" className="block text-xs font-semibold text-slate-700 mb-1.5">Database Name</label>
+                <input
+                  id="mysql-database"
+                  type="text"
+                  value={mysqlDatabase}
+                  onChange={(e) => setMysqlDatabase(e.target.value)}
+                  placeholder="timemark_attendance"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">Created automatically if it does not already exist.</p>
+              </div>
+              <div>
+                <label htmlFor="mysql-user" className="block text-xs font-semibold text-slate-700 mb-1.5">Username</label>
+                <input
+                  id="mysql-user"
+                  type="text"
+                  autoComplete="off"
+                  value={mysqlUser}
+                  onChange={(e) => setMysqlUser(e.target.value)}
+                  placeholder="root"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label htmlFor="mysql-password" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Password {bundle.settings.mysql.hasPassword && '· saved securely'}
+                </label>
+                <input
+                  id="mysql-password"
+                  type="password"
+                  autoComplete="new-password"
+                  value={mysqlPassword}
+                  onChange={(e) => setMysqlPassword(e.target.value)}
+                  placeholder={bundle.settings.mysql.hasPassword ? 'Leave blank to keep the existing password' : 'MySQL password'}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono"
+                />
+                {!bundle.settings.encryptionKeyConfigured && (
+                  <p className="mt-1 text-xs text-amber-700">
+                    Tip: Set CREDENTIALS_ENCRYPTION_KEY in your environment so the saved MySQL password persists across server restarts.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <label htmlFor="mysql-ssl" className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
+              <input
+                id="mysql-ssl"
+                type="checkbox"
+                checked={mysqlSsl}
+                onChange={(e) => setMysqlSsl(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300"
+              />
+              Use SSL/TLS when connecting to MySQL
+            </label>
+
+            {mysqlTestResult && (
+              <div
+                className={cn(
+                  'rounded-lg border px-3.5 py-2.5 text-xs font-medium flex items-center gap-2',
+                  mysqlTestResult.ok ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-700',
+                )}
+              >
+                {mysqlTestResult.ok ? <CheckCircle2 className="h-4 w-4 shrink-0" /> : <AlertTriangle className="h-4 w-4 shrink-0" />}
+                {mysqlTestResult.text}
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={testingMysql}
+              onClick={() => void handleTestMysql()}
+              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+            >
+              {testingMysql ? 'Connecting & preparing database...' : 'Verify Connection & Create Database'}
+            </button>
           </div>
         )}
 
@@ -735,13 +887,12 @@ export function DatabaseSettingsSection({
           </div>
         )}
 
-        <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer pt-2 border-t border-slate-100">
-          <input type="checkbox" checked={migrateData} onChange={(e) => setMigrateData(e.target.checked)} className="h-4 w-4 rounded border-slate-300" />
-          Migrate existing records when switching storage providers
-        </label>
+        <p className="text-xs leading-relaxed text-slate-500 pt-3 border-t border-slate-100">
+          Switching providers automatically copies all existing data — company, admins, employees, departments, attendance, corrections, settings, and audit logs — into the selected storage.
+        </p>
 
         <button type="submit" disabled={saving} className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60">
-          {saving ? 'Applying...' : 'Save & Activate Storage'}
+          {saving ? 'Applying & migrating data...' : 'Save & Activate Storage'}
         </button>
       </form>
 

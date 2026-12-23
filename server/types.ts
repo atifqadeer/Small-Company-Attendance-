@@ -156,6 +156,14 @@ export interface AppSettings {
       auditLogs: string;
     };
   };
+  mysql: {
+    host: string;
+    port: number;
+    user: string;
+    passwordEncrypted: string; // encrypted password stored server-side only
+    database: string;
+    ssl: boolean;
+  };
   updatedAt: string;
 }
 

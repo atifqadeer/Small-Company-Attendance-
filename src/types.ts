@@ -159,6 +159,14 @@ export interface PublicSettings {
       auditLogs: string;
     };
   };
+  mysql: {
+    host: string;
+    port: number;
+    user: string;
+    hasPassword: boolean;
+    database: string;
+    ssl: boolean;
+  };
   encryptionKeyConfigured: boolean;
   updatedAt: string;
 }
@@ -173,6 +181,7 @@ export interface StorageStatusInfo {
   files?: Array<{name: string; exists: boolean; sizeBytes: number; checksum: string}>;
   spreadsheetId?: string;
   worksheets?: string[];
+  mysqlDatabase?: string;
 }
 
 export interface AuditLog {

@@ -22,12 +22,14 @@ export interface StorageStatusInfo {
   files?: Array<{name: string; exists: boolean; sizeBytes: number; checksum: string}>;
   spreadsheetId?: string;
   worksheets?: string[];
+  mysqlDatabase?: string;
 }
 
 export interface StorageAdapter {
   readonly provider: StorageProvider;
   init(): Promise<void>;
   getStatus(): Promise<StorageStatusInfo>;
+  close?(): Promise<void>;
 
   getCompany(): Promise<CompanyInfo | null>;
   saveCompany(company: CompanyInfo): Promise<CompanyInfo>;
@@ -96,6 +98,14 @@ export function createDefaultSettings(): AppSettings {
         sessions: 'Sessions',
         auditLogs: 'Audit Logs',
       },
+    },
+    mysql: {
+      host: process.env.MYSQL_HOST?.trim() || '',
+      port: Number.parseInt(process.env.MYSQL_PORT || '3306', 10) || 3306,
+      user: process.env.MYSQL_USER?.trim() || '',
+      passwordEncrypted: '',
+      database: process.env.MYSQL_DATABASE?.trim() || '',
+      ssl: /^(1|true|yes|require|on)$/i.test(process.env.MYSQL_SSL?.trim() || ''),
     },
     updatedAt: now,
   };

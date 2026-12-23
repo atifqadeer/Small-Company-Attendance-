@@ -9,7 +9,9 @@ A full-stack, installable Progressive Web App (PWA) for managing employees, trac
 - **Storage Adapters**:
   1. **TXT/JSON File Storage** (default for local development / persistent disk): Atomic writes with per-file promise locking in `./storage/*.txt` and SHA-256 backup/restore verification.
   2. **Google Sheets API v4** (recommended for serverless production): Automatically creates and syncs `Company`, `Admins`, `Employees`, `Departments`, `Attendance`, `Corrections`, `Settings`, `Sessions`, and `Audit Logs` worksheets.
-- **Security**: `bcryptjs` password hashing, AES-256-GCM encryption for stored Google private keys, HTTP-only secure partitioned session cookies + in-memory Bearer token support, trusted proxy IP extraction, IP/CIDR matching via `ipaddr.js`, login lockout rate limiting, CSRF origin verification, CSV formula-injection neutralization, and complete audit logging.
+  3. **MySQL**: Durable SQL storage with automatic database and `timemark_storage` table creation.
+- **Storage Switching & Migration**: Choose TXT/JSON, Google Sheets, or MySQL in **Admin Dashboard → Database Settings**. Switching providers automatically migrates all records (company, admins, employees, departments, attendance, corrections, settings, and audit logs) into the selected storage while keeping active sessions signed in.
+- **Security**: `bcryptjs` password hashing, AES-256-GCM encryption for stored Google private keys and MySQL passwords, HTTP-only secure partitioned session cookies + in-memory Bearer token support, trusted proxy IP extraction, IP/CIDR matching via `ipaddr.js`, login lockout rate limiting, CSRF origin verification, CSV formula-injection neutralization, and complete audit logging.
 
 ## Quick Start (Local Development)
 
@@ -39,7 +41,23 @@ A full-stack, installable Progressive Web App (PWA) for managing employees, trac
    - `GOOGLE_SHEETS_SPREADSHEET_ID`
    - `CREDENTIALS_ENCRYPTION_KEY` (32+ random characters)
    - `SESSION_SECRET` (32+ random characters)
-5. Or open **Admin Dashboard → Database Settings**, enter your Service Account email, Private Key, and Spreadsheet ID/URL, click **Verify Credentials & Bootstrap Sheets**, and activate Google Sheets storage (with optional data migration from TXT/JSON).
+5. Or open **Admin Dashboard → Database Settings**, enter your Service Account email, Private Key, and Spreadsheet ID/URL, click **Verify Credentials & Bootstrap Sheets**, and activate Google Sheets storage.
+
+## MySQL Setup
+
+MySQL can be configured from the UI or with environment variables:
+
+1. Open **Admin Dashboard → Database Settings** and select **MySQL**.
+2. Enter the host, port, database name, username, password, and optionally enable SSL/TLS.
+3. Click **Verify Connection & Create Database**. If the database does not exist, TimeMark creates it (utf8mb4) and creates the `timemark_storage` table automatically. The MySQL user needs `CREATE DATABASE` privilege for a missing database, plus normal read/write privileges on the database.
+4. Click **Save & Activate Storage**. All existing records are copied into MySQL and the active provider is switched.
+
+Environment variables (useful for Vercel/serverless where local files are ephemeral):
+
+- `STORAGE_PROVIDER="mysql"`
+- `MYSQL_URL` (for example `mysql://user:password@host:3306/timemark_attendance`) **or** `MYSQL_HOST`, `MYSQL_PORT` (default `3306`), `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`
+- `MYSQL_SSL="true"` (optional)
+- `CREDENTIALS_ENCRYPTION_KEY` (32+ random characters, required for saved passwords to survive server restarts)
 
 ## Deploying to Vercel
 
