@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type {AppSettings, AuditLog, UserRole} from '../types.ts';
+import type {AppSettings, AuditLog, SessionRecord, UserRole} from '../types.ts';
 import {FileStorageAdapter} from './fileAdapter.ts';
 import {createMySqlStorageAdapterFromEnv} from './mysqlAdapter.ts';
 import {createDefaultSettings, isServerlessRuntime, type StorageAdapter} from './interface.ts';
@@ -144,6 +144,27 @@ export async function switchActiveStorage(
     await next.importBackup(backup);
   } else {
     await next.saveSettings(settings);
+  }
+
+  // Backups never contain sessions, so carry live sessions over explicitly.
+  // Otherwise the admin performing the switch is signed out immediately.
+  if (prev !== next) {
+    const now = Date.now();
+    let previousSessions: SessionRecord[] = [];
+    try {
+      previousSessions = (await prev.getSessions()).filter(
+        (session) => new Date(session.expiresAt).getTime() > now,
+      );
+    } catch {
+      previousSessions = [];
+    }
+    if (previousSessions.length > 0) {
+      const carriedTokens = new Set(previousSessions.map((session) => session.tokenHash));
+      const nextSessions = (await next.getSessions()).filter(
+        (session) => !carriedTokens.has(session.tokenHash),
+      );
+      await next.saveSessions([...nextSessions, ...previousSessions]);
+    }
   }
 
   // Keep bootstrap provider pointer synced locally when writable (non-fatal on serverless)
