@@ -2268,7 +2268,12 @@ export function createApiRouter(): express.Router {
     try {
       const store = getStorage();
       const existing = await store.getSettings();
-      const provider = req.body.storageProvider === 'google_sheets' ? 'google_sheets' : 'file';
+      const requestedProvider = req.body.storageProvider;
+      if (!['file', 'google_sheets', 'mysql'].includes(requestedProvider)) {
+        res.status(400).json({error: 'Choose a supported storage provider.'});
+        return;
+      }
+      const provider = requestedProvider as AppSettings['storageProvider'];
       const migrateData = Boolean(req.body.migrateData);
 
       const newPrivateKeyRaw = typeof req.body.privateKey === 'string' ? req.body.privateKey.trim() : '';
